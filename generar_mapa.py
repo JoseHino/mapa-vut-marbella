@@ -34,8 +34,23 @@ UA = {"User-Agent": "Mozilla/5.0"}
 
 
 def descarga_por_trozos(url, path, trozo=4 * 1024 * 1024):
-    h = urllib.request.urlopen(urllib.request.Request(url, method="HEAD", headers=UA), timeout=60)
-    total, etag = int(h.headers["Content-Length"]), h.headers.get("ETag")
+    total = etag = None
+    for intento in range(6):  # el servidor de la Junta corta a veces la primera conexion desde GitHub
+        try:
+            h = urllib.request.urlopen(urllib.request.Request(url, method="HEAD", headers=UA), timeout=60)
+            total, etag = int(h.headers["Content-Length"]), h.headers.get("ETag")
+            break
+        except Exception as e:
+            print(f"  cabecera: intento {intento + 1} fallido ({e})", flush=True)
+            try:  # alternativa: pedir 1 byte y leer el tamano de Content-Range
+                r = urllib.request.urlopen(urllib.request.Request(url, headers={**UA, "Range": "bytes=0-0"}), timeout=60)
+                total, etag = int(r.headers["Content-Range"].split("/")[-1]), r.headers.get("ETag")
+                break
+            except Exception as e2:
+                print(f"  cabecera (rango): intento {intento + 1} fallido ({e2})", flush=True)
+            time.sleep(20 * (intento + 1))
+    if total is None:
+        sys.exit("El servidor del RTA no responde; no se publica nada")
     with open(path, "wb") as f:
         pos = 0
         while pos < total:

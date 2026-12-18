@@ -12,7 +12,8 @@ Cada VUT trae sus coordenadas (UTM ETRS89 30N) y su referencia catastral.
  - vut_index.json: VUT por referencia catastral, para generar_edificios.py (vista 3D).
 """
 
-import csv, json, os, re, sys, time, urllib.parse, urllib.request
+import csv, json, os, re, sys, threading, time, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter, defaultdict
 from datetime import date
 from pyproj import Transformer
@@ -33,6 +34,10 @@ DATASET = "https://www.juntadeandalucia.es/ssdigitales/festa/download-pro/datase
 UA = {"User-Agent": "Mozilla/5.0"}
 
 
+class DatasetCambiado(Exception):
+    """La Junta ha regenerado el dataset a mitad de la descarga."""
+
+
 def descarga_por_trozos(url, path, trozo=4 * 1024 * 1024):
     total = etag = None
     for intento in range(6):  # el servidor de la Junta corta a veces la primera conexion desde GitHub
@@ -51,29 +56,66 @@ def descarga_por_trozos(url, path, trozo=4 * 1024 * 1024):
             time.sleep(20 * (intento + 1))
     if total is None:
         sys.exit("El servidor del RTA no responde; no se publica nada")
+
+    # Trozos en paralelo: el servidor limita la velocidad por conexion, asi
+    # que en secuencial la descarga duraba 40-53 min y cualquier regeneracion
+    # del fichero a mitad (la Junta lo sustituye hacia mediodia) la mataba.
+    rangos = [(pos, min(pos + trozo, total) - 1) for pos in range(0, total, trozo)]
     with open(path, "wb") as f:
-        pos = 0
-        while pos < total:
-            fin = min(pos + trozo, total) - 1
-            for intento in range(8):
-                try:
-                    req = urllib.request.Request(url, headers={**UA, "Range": f"bytes={pos}-{fin}"})
-                    r = urllib.request.urlopen(req, timeout=120)
-                    if etag and r.headers.get("ETag") not in (None, etag):
-                        sys.exit("El dataset ha cambiado durante la descarga; no se publica nada")
-                    b = r.read()
-                    if len(b) == fin - pos + 1:
-                        break
-                except Exception as e:
-                    print(f"  trozo {pos}: intento {intento + 1} fallido ({e})", flush=True)
-                time.sleep(5 * (intento + 1))
-            else:
-                sys.exit(f"No se ha podido descargar el trozo {pos}-{fin} del RTA; no se publica nada")
-            f.write(b)
-            pos = fin + 1
+        f.truncate(total)
+    hechos = 0
+    candado = threading.Lock()
+
+    def baja(pos, fin):
+        nonlocal hechos
+        for intento in range(8):
+            try:
+                req = urllib.request.Request(url, headers={**UA, "Range": f"bytes={pos}-{fin}"})
+                r = urllib.request.urlopen(req, timeout=120)
+                if etag and r.headers.get("ETag") not in (None, etag):
+                    raise DatasetCambiado
+                b = r.read()
+                if len(b) == fin - pos + 1:
+                    with open(path, "r+b") as f:
+                        f.seek(pos)
+                        f.write(b)
+                    with candado:
+                        hechos += 1
+                        print(f"  trozo {hechos}/{len(rangos)}", flush=True)
+                    return
+            except DatasetCambiado:
+                raise
+            except Exception as e:
+                print(f"  trozo {pos}: intento {intento + 1} fallido ({e})", flush=True)
+            time.sleep(5 * (intento + 1))
+        sys.exit(f"No se ha podido descargar el trozo {pos}-{fin} del RTA; no se publica nada")
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futuros = [ex.submit(baja, pos, fin) for pos, fin in rangos]
+        try:
+            for fut in as_completed(futuros):
+                fut.result()
+        except DatasetCambiado:
+            for fut in futuros:
+                fut.cancel()
+            raise
     if os.path.getsize(path) != total:
         sys.exit("Descarga del RTA incompleta; no se publica nada")
     print(f"RTA completo descargado: {total / 1e6:.0f} MB", flush=True)
+
+
+def descarga_con_reinicios(url, path):
+    # Si la Junta regenera el dataset a mitad de descarga, se empieza de
+    # cero releyendo la cabecera (nuevo tamano/ETag) en vez de abortar:
+    # era la causa de los fallos del 16, 17 y 18-12-2026.
+    for reinicio in range(4):
+        try:
+            descarga_por_trozos(url, path)
+            return
+        except DatasetCambiado:
+            print(f"El dataset ha cambiado durante la descarga; reinicio {reinicio + 1}/3", flush=True)
+            time.sleep(30)
+    sys.exit("El dataset del RTA no deja de cambiar durante la descarga; no se publica nada")
 
 
 # -- 1. Registro ----------------------------------------------------------------
@@ -83,7 +125,7 @@ except Exception:
     rta_fecha = ""
 ruta = os.path.join(BASE, "rta_completo.json")
 if os.environ.get("USE_CACHE") != "1" or not os.path.exists(ruta):
-    descarga_por_trozos(DATASET, ruta)
+    descarga_con_reinicios(DATASET, ruta)
 todos = json.load(open(ruta, encoding="utf8"))
 recs = [r for r in todos if r.get("object_type_id") == 46
         and str(r.get("municipalities") or "").strip().upper() == "MARBELLA"]
